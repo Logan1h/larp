@@ -1342,24 +1342,27 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let bytes = super::created::container_bytes();
+        let (bytes, shaders_len) = super::created::startup_containers();
         let mut stored = super::created::ListedShaders::new(&bytes);
-        let list_bytes = super::created::list_bytes();
+        let (list_bytes, list_len) = super::created::startup_list();
         let mut states = super::created::GraphicsStates::default();
-        let with_variant = super::created::quads();
+        let (with_variant, quads_len) = super::created::startup_quads();
+        let mut keys = std::collections::HashSet::new();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        super::created::visit_listed(&list_bytes, |listed| {
+        let whole = super::created::visit_listed(&list_bytes, |listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders()
                 .iter()
                 .map(|&(stage, hash)| stored.resolve(stage, hash))
                 .collect();
             let Some(shaders) = shaders else {
+                keys.insert(listed.key_cached(&mut states));
                 without_shader += 1;
                 return;
             };
             let (graphics, described) = listed.graphics_cached(&mut states);
             let p = shared(Pending::new_described(shaders, graphics, described));
+            keys.insert(p.key().to_owned());
             queue(&p);
             queued += 1;
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
@@ -1382,6 +1385,21 @@ fn listed() {
                 variants += 1;
             }
         });
+        if let (Some(dir), Some(list_len), Some(shaders_len), Some(quads_len)) =
+            (super::blobs::dir(), list_len, shaders_len, quads_len)
+        {
+            super::created::seed_disk(
+                dir.to_path_buf(),
+                keys,
+                whole,
+                stored.shader_hashes(),
+                stored.whole(),
+                with_variant,
+                list_len,
+                shaders_len,
+                quads_len,
+            );
+        }
         tracing::info!(
             listed = queued + without_shader,
             queued,
