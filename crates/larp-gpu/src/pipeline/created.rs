@@ -224,19 +224,74 @@ pub(crate) fn waiting() -> bool {
         })
 }
 
+const STAMP_WINDOW: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    sample_hash: [u8; 32],
+}
+
+fn sample_offsets(len: u64) -> [u64; 3] {
+    let win = STAMP_WINDOW as u64;
+    let mid = (len / 2).saturating_sub(win / 2);
+    let tail = len.saturating_sub(win);
+    [0, mid, tail]
+}
+
+fn sample_hash_slice(bytes: &[u8]) -> [u8; 32] {
+    let len = bytes.len() as u64;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&len.to_le_bytes());
+    if bytes.len() <= STAMP_WINDOW * 3 {
+        hasher.update(bytes);
+    } else {
+        for off in sample_offsets(len) {
+            let start = off as usize;
+            hasher.update(&bytes[start..start + STAMP_WINDOW]);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn sample_hash_file(file: &mut File, len: u64) -> io::Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&len.to_le_bytes());
+    if len <= (STAMP_WINDOW * 3) as u64 {
+        let mut buf = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut buf)?;
+        if buf.len() as u64 != len {
+            return Err(io::Error::other("catalog file size changed during read"));
+        }
+        hasher.update(&buf);
+    } else {
+        let mut buf = [0u8; STAMP_WINDOW];
+        for off in sample_offsets(len) {
+            file.seek(SeekFrom::Start(off))?;
+            file.read_exact(&mut buf)?;
+            hasher.update(&buf);
+        }
+        if file.metadata()?.len() != len {
+            return Err(io::Error::other("catalog file size changed during read"));
+        }
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
 struct StartupMeta {
     dir: PathBuf,
-    list_len: Option<u64>,
-    shaders_len: Option<u64>,
-    quads_len: Option<u64>,
+    list_stamp: Option<FileStamp>,
+    shaders_stamp: Option<FileStamp>,
+    quads_stamp: Option<FileStamp>,
 }
 
 impl StartupMeta {
     fn matches(&self, dir: &Path) -> bool {
         self.dir == dir
-            && file_len(&dir.join(FILE)).ok() == Some(self.list_len)
-            && file_len(&dir.join(SHADERS_FILE)).ok() == Some(self.shaders_len)
-            && file_len(&dir.join(QUADS_FILE)).ok() == Some(self.quads_len)
+            && file_stamp(&dir.join(FILE)).ok() == Some(self.list_stamp)
+            && file_stamp(&dir.join(SHADERS_FILE)).ok() == Some(self.shaders_stamp)
+            && file_stamp(&dir.join(QUADS_FILE)).ok() == Some(self.quads_stamp)
     }
 }
 
@@ -257,12 +312,17 @@ struct Disk {
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
-fn file_len(path: &Path) -> io::Result<Option<u64>> {
-    match std::fs::metadata(path) {
-        Ok(meta) => Ok(Some(meta.len())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+fn file_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let sample_hash = sample_hash_file(&mut file, len)?;
+    Ok(Some(FileStamp { len, modified, sample_hash }))
 }
 
 impl Disk {
@@ -554,33 +614,47 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     whole as u64
 }
 
-fn read_startup_file(dir: &Path, file: &str) -> (Vec<u8>, Option<Option<u64>>) {
-    match std::fs::read(dir.join(file)) {
-        Ok(bytes) => {
-            let len = bytes.len() as u64;
-            (bytes, Some(Some(len)))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), Some(None)),
-        Err(_) => (Vec::new(), None),
+fn read_startup_file(dir: &Path, file: &str) -> (Vec<u8>, Option<Option<FileStamp>>) {
+    let mut handle = match File::open(dir.join(file)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (Vec::new(), Some(None)),
+        Err(_) => return (Vec::new(), None),
+    };
+    let mut bytes = Vec::new();
+    if handle.read_to_end(&mut bytes).is_err() {
+        return (Vec::new(), None);
     }
+    let Ok(meta) = handle.metadata() else {
+        return (bytes, None);
+    };
+    let len = meta.len();
+    if bytes.len() as u64 != len {
+        return (bytes, None);
+    }
+    let stamp = FileStamp {
+        len,
+        modified: meta.modified().ok(),
+        sample_hash: sample_hash_slice(&bytes),
+    };
+    (bytes, Some(Some(stamp)))
 }
 
-pub(crate) fn startup_containers() -> (Vec<u8>, Option<Option<u64>>) {
+pub(crate) fn startup_containers() -> (Vec<u8>, Option<Option<FileStamp>>) {
     super::blobs::dir().map_or_else(|| (Vec::new(), None), |dir| read_startup_file(dir, SHADERS_FILE))
 }
 
-pub(crate) fn startup_list() -> (Vec<u8>, Option<Option<u64>>) {
+pub(crate) fn startup_list() -> (Vec<u8>, Option<Option<FileStamp>>) {
     super::blobs::dir().map_or_else(|| (Vec::new(), None), |dir| read_startup_file(dir, FILE))
 }
 
-pub(crate) fn startup_quads() -> (HashSet<String>, Option<Option<u64>>) {
+pub(crate) fn startup_quads() -> (HashSet<String>, Option<Option<FileStamp>>) {
     let Some(dir) = super::blobs::dir() else {
         return (HashSet::new(), None);
     };
-    let (bytes, len) = read_startup_file(dir, QUADS_FILE);
+    let (bytes, stamp) = read_startup_file(dir, QUADS_FILE);
     let text = String::from_utf8(bytes).unwrap_or_default();
     let keys = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
-    (keys, len)
+    (keys, stamp)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -591,9 +665,9 @@ pub(crate) fn seed_disk(
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
-    list_len: Option<u64>,
-    shaders_len: Option<u64>,
-    quads_len: Option<u64>,
+    list_stamp: Option<FileStamp>,
+    shaders_stamp: Option<FileStamp>,
+    quads_stamp: Option<FileStamp>,
 ) {
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
     seed_disk_into(
@@ -604,9 +678,9 @@ pub(crate) fn seed_disk(
         shaders,
         shaders_whole,
         quads,
-        list_len,
-        shaders_len,
-        quads_len,
+        list_stamp,
+        shaders_stamp,
+        quads_stamp,
     );
 }
 
@@ -619,9 +693,9 @@ fn seed_disk_into(
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
-    list_len: Option<u64>,
-    shaders_len: Option<u64>,
-    quads_len: Option<u64>,
+    list_stamp: Option<FileStamp>,
+    shaders_stamp: Option<FileStamp>,
+    quads_stamp: Option<FileStamp>,
 ) {
     if slot.is_some() {
         return;
@@ -636,9 +710,9 @@ fn seed_disk_into(
         drawn_whole: 0,
         startup: Some(StartupMeta {
             dir,
-            list_len,
-            shaders_len,
-            quads_len,
+            list_stamp,
+            shaders_stamp,
+            quads_stamp,
         }),
     });
 }
@@ -1384,14 +1458,14 @@ mod tests {
     }
 
     fn seed_from_dir(dir: &Path) -> Disk {
-        let (shader_bytes, shaders_len) = read_startup_file(dir, SHADERS_FILE);
+        let (shader_bytes, shaders_stamp) = read_startup_file(dir, SHADERS_FILE);
         let stored = ListedShaders::new(&shader_bytes);
-        let (list_bytes, list_len) = read_startup_file(dir, FILE);
-        let (quads, quads_len) = {
-            let (bytes, len) = read_startup_file(dir, QUADS_FILE);
+        let (list_bytes, list_stamp) = read_startup_file(dir, FILE);
+        let (quads, quads_stamp) = {
+            let (bytes, stamp) = read_startup_file(dir, QUADS_FILE);
             let text = String::from_utf8(bytes).unwrap_or_default();
             let keys = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
-            (keys, len)
+            (keys, stamp)
         };
         let mut keys = HashSet::new();
         let mut states = GraphicsStates::default();
@@ -1407,9 +1481,9 @@ mod tests {
             stored.shader_hashes(),
             stored.whole(),
             quads,
-            list_len.unwrap(),
-            shaders_len.unwrap(),
-            quads_len.unwrap(),
+            list_stamp.unwrap(),
+            shaders_stamp.unwrap(),
+            quads_stamp.unwrap(),
         );
         slot.unwrap()
     }
@@ -1570,5 +1644,77 @@ mod tests {
         let d = slot.unwrap();
         assert_eq!(d.whole, 42);
         assert!(d.keys.contains("existing"));
+    }
+
+    #[test]
+    fn startup_seeded_disk_falls_back_on_same_length_overwrite() {
+        let tmp = TempDir::new("same-len");
+        let dir = &tmp.0;
+        let (s1, r1, key1) = pixel_recipe(b"same-len-one");
+        let (s_alt, r_alt, key_alt) = pixel_recipe(b"same-len-two");
+        assert_eq!(key1.len(), key_alt.len());
+
+        append_shaders(&dir.join(SHADERS_FILE), 0, &[Arc::clone(&s1)]).unwrap();
+        let b1 = r1.body();
+        append(&dir.join(FILE), 0, TAG, [b1.as_slice()].into_iter()).unwrap();
+        std::fs::write(dir.join(QUADS_FILE), format!("{key1}\n")).unwrap();
+
+        let old_shaders_len = std::fs::metadata(dir.join(SHADERS_FILE)).unwrap().len();
+        let old_list_len = std::fs::metadata(dir.join(FILE)).unwrap().len();
+        let old_quads_len = std::fs::metadata(dir.join(QUADS_FILE)).unwrap().len();
+
+        let mut disk = Some(seed_from_dir(dir));
+        assert!(disk.as_ref().unwrap().startup.as_ref().unwrap().matches(dir));
+
+        // Overwrite all three files in place with different contents of the EXACT same byte lengths.
+        let _ = std::fs::remove_file(dir.join(SHADERS_FILE));
+        let _ = std::fs::remove_file(dir.join(FILE));
+        append_shaders(&dir.join(SHADERS_FILE), 0, &[Arc::clone(&s_alt)]).unwrap();
+        let b_alt = r_alt.body();
+        assert_eq!(b_alt.len(), b1.len());
+        append(&dir.join(FILE), 0, TAG, [b_alt.as_slice()].into_iter()).unwrap();
+        std::fs::write(dir.join(QUADS_FILE), format!("{key_alt}\n")).unwrap();
+
+        assert_eq!(std::fs::metadata(dir.join(SHADERS_FILE)).unwrap().len(), old_shaders_len);
+        assert_eq!(std::fs::metadata(dir.join(FILE)).unwrap().len(), old_list_len);
+        assert_eq!(std::fs::metadata(dir.join(QUADS_FILE)).unwrap().len(), old_quads_len);
+        assert!(!disk.as_ref().unwrap().startup.as_ref().unwrap().matches(dir));
+
+        // Note r1/s1: fallback must re-read disk and NOT suppress r1/s1 even though startup saw it.
+        let noted = Mutex::new(Some(Noted::default()));
+        noted.lock().unwrap().as_mut().unwrap().note(&key1, &r1, &[Arc::clone(&s1)]);
+        assert!(matches!(save_to(dir, &mut disk, &noted, append_shaders), Some(Ok((1, 2)))));
+
+        let verified = Disk::read(dir).unwrap();
+        assert_eq!(verified.keys, HashSet::from([key_alt, key1]));
+        assert_eq!(verified.shaders, HashSet::from([s_alt.hash.clone(), s1.hash.clone()]));
+    }
+
+    #[test]
+    fn file_stamp_sample_hash_matches_in_memory_slice_for_small_and_large_files() {
+        let tmp = TempDir::new("stamp");
+        let dir = &tmp.0;
+
+        for (name, len) in [("small.bin", 4096usize), ("large.bin", 32768usize)] {
+            let mut data = vec![0u8; len];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = (i.wrapping_mul(31) ^ (i >> 5)) as u8;
+            }
+            let path = dir.join(name);
+            std::fs::write(&path, &data).unwrap();
+            let stamp = file_stamp(&path).unwrap().unwrap();
+            assert_eq!(stamp.len, len as u64);
+            assert_eq!(stamp.sample_hash, sample_hash_slice(&data));
+
+            // Single-byte mutation in head, middle, and tail must change sample_hash.
+            for pos in [10usize, len / 2, len - 10] {
+                let mut mutated = data.clone();
+                mutated[pos] ^= 0xFF;
+                std::fs::write(&path, &mutated).unwrap();
+                let mutated_stamp = file_stamp(&path).unwrap().unwrap();
+                assert_ne!(mutated_stamp.sample_hash, stamp.sample_hash);
+                assert_eq!(mutated_stamp.sample_hash, sample_hash_slice(&mutated));
+            }
+        }
     }
 }

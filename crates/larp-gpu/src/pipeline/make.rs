@@ -1342,11 +1342,11 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let (bytes, shaders_len) = super::created::startup_containers();
+        let (bytes, shaders_stamp) = super::created::startup_containers();
         let mut stored = super::created::ListedShaders::new(&bytes);
-        let (list_bytes, list_len) = super::created::startup_list();
+        let (list_bytes, list_stamp) = super::created::startup_list();
         let mut states = super::created::GraphicsStates::default();
-        let (with_variant, quads_len) = super::created::startup_quads();
+        let (with_variant, quads_stamp) = super::created::startup_quads();
         let mut keys = std::collections::HashSet::new();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         let whole = super::created::visit_listed(&list_bytes, |listed| {
@@ -1385,8 +1385,8 @@ fn listed() {
                 variants += 1;
             }
         });
-        if let (Some(dir), Some(list_len), Some(shaders_len), Some(quads_len)) =
-            (super::blobs::dir(), list_len, shaders_len, quads_len)
+        if let (Some(dir), Some(list_stamp), Some(shaders_stamp), Some(quads_stamp)) =
+            (super::blobs::dir(), list_stamp, shaders_stamp, quads_stamp)
         {
             super::created::seed_disk(
                 dir.to_path_buf(),
@@ -1395,9 +1395,9 @@ fn listed() {
                 stored.shader_hashes(),
                 stored.whole(),
                 with_variant,
-                list_len,
-                shaders_len,
-                quads_len,
+                list_stamp,
+                shaders_stamp,
+                quads_stamp,
             );
         }
         tracing::info!(
