@@ -933,6 +933,26 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// Reads the NVIDIA driver version and Blackwell flag from an already-created
+/// host cell without initializing it. Offline tools such as `larp translate`
+/// do not create the D3D12 host, and lazily constructing it here would mutate
+/// the process-wide `LARP_HOST_MAX_WAVE` setting mid-run (#3238).
+fn active_nvidia_shadow_host_from<T>(
+    cell: &std::sync::OnceLock<Option<T>>,
+    read: impl FnOnce(&T) -> (Option<u32>, bool),
+) -> (Option<u32>, bool) {
+    let Some(host) = crate::host::initialized(cell) else {
+        return (None, false);
+    };
+    read(host)
+}
+
+fn active_nvidia_shadow_host() -> (Option<u32>, bool) {
+    active_nvidia_shadow_host_from(crate::host::host_cell(), |h| {
+        (h.nvidia_driver_version(), h.is_nvidia_blackwell())
+    })
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -942,9 +962,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
-        let host_info = crate::host::host();
-        let ver = host_info.and_then(|h| h.nvidia_driver_version());
-        let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
+        let (ver, blackwell) = active_nvidia_shadow_host();
         match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
             NvidiaShadowPolicy::SkipByOverride => {
                 tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
@@ -1308,6 +1326,41 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn nvidia_shadow_host_query_does_not_initialize_host_or_mutate_wave_width() {
+        use std::sync::OnceLock;
+
+        // Uninitialized host cell (as in offline `larp translate`): must not
+        // initialize the cell or call into host queries (#3238).
+        let uninit: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
+        let mut called = false;
+        let (ver, blackwell) = super::active_nvidia_shadow_host_from(&uninit, |h| {
+            called = true;
+            *h
+        });
+        assert!(!called);
+        assert!(uninit.get().is_none());
+        assert_eq!((ver, blackwell), (None, false));
+
+        // Without an initialized host, default policy picks -O3 and explicit env overrides still apply.
+        const H: &str = "191ecaed66eea3b1";
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, ver, blackwell, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), ver, blackwell, true), NvidiaShadowPolicy::UseOd);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), ver, blackwell, true), NvidiaShadowPolicy::SkipByOverride);
+
+        // Initialized host cell (as in-game `larp run`): preserves Blackwell 616-620 -Od selection.
+        let init: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
+        let _ = init.set(Some((Some(61714), true)));
+        let (ver, blackwell) = super::active_nvidia_shadow_host_from(&init, |h| *h);
+        assert_eq!((ver, blackwell), (Some(61714), true));
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, ver, blackwell, true), NvidiaShadowPolicy::UseOd);
+
+        // Initialized-to-None cell (host creation failed / no GPU): safely returns (None, false).
+        let empty: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
+        let _ = empty.set(None);
+        assert_eq!(super::active_nvidia_shadow_host_from(&empty, |h| *h), (None, false));
     }
 }
 
