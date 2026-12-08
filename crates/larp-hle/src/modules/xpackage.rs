@@ -46,25 +46,48 @@ fn is_ours(id: *const c_char) -> bool {
     text(id).is_some_and(|id| id == identifier())
 }
 
+/// Maximum directory nesting traversed when sizing the package folder.
+const MAX_DIR_DEPTH: usize = 32;
+
+/// Counts regular file bytes under `root` iteratively without following
+/// symlinks or NTFS junctions (preventing infinite recursion on link cycles
+/// and avoiding double-counting), stopping past `max_depth` levels.
+fn dir_size(root: &Path, max_depth: usize) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth < max_depth {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
 /// Bytes in the package folder, counted once.
 fn package_bytes() -> u64 {
-    fn size(dir: &Path) -> u64 {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return 0;
-        };
-        entries
-            .flatten()
-            .map(|e| match e.metadata() {
-                Ok(m) if m.is_dir() => size(&e.path()),
-                Ok(m) => m.len(),
-                Err(_) => 0,
-            })
-            .sum()
-    }
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
         let exe = runtime::main_image().and_then(runtime::image_path);
-        exe.as_deref().and_then(Path::parent).map_or(0, size)
+        exe.as_deref()
+            .and_then(Path::parent)
+            .map_or(0, |dir| dir_size(dir, MAX_DIR_DEPTH))
     })
 }
 
@@ -310,3 +333,86 @@ static VTABLE: Methods<40> = Methods([
     mount_result as *const (),          // 0x130
     enumerate as *const (),             // 0x138
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!(
+                "larp-xpackage-{label}-{}-{stamp}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn dir_size_sums_nested_files_and_handles_missing_root() {
+        let root = TempDir::new("nested");
+        let sub = root.0.join("a").join("b");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.0.join("top.bin"), vec![1u8; 100]).unwrap();
+        std::fs::write(sub.join("leaf.bin"), vec![2u8; 250]).unwrap();
+
+        assert_eq!(dir_size(&root.0, MAX_DIR_DEPTH), 350);
+        assert_eq!(dir_size(&root.0.join("does-not-exist"), MAX_DIR_DEPTH), 0);
+    }
+
+    #[test]
+    fn dir_size_respects_depth_limit() {
+        let root = TempDir::new("depth");
+        let d1 = root.0.join("d1");
+        let d2 = d1.join("d2");
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::write(root.0.join("f0.bin"), vec![0u8; 10]).unwrap();
+        std::fs::write(d1.join("f1.bin"), vec![0u8; 20]).unwrap();
+        std::fs::write(d2.join("f2.bin"), vec![0u8; 40]).unwrap();
+
+        assert_eq!(dir_size(&root.0, 0), 10);
+        assert_eq!(dir_size(&root.0, 1), 30);
+        assert_eq!(dir_size(&root.0, 2), 70);
+    }
+
+    #[test]
+    fn dir_size_skips_directory_link_cycles() {
+        let root = TempDir::new("cycle");
+        let sub = root.0.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("data.bin"), vec![7u8; 128]).unwrap();
+
+        let link = sub.join("loop_back");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&root.0)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&root.0, &link).is_ok();
+
+        assert!(linked, "expected directory junction/symlink creation to succeed");
+        // Must terminate without recursing through `loop_back` and count only `data.bin`.
+        assert_eq!(dir_size(&root.0, MAX_DIR_DEPTH), 128);
+        // Remove the junction before TempDir::drop so cleanup never traverses it.
+        let _ = std::fs::remove_dir(&link);
+    }
+}
