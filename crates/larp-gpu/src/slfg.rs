@@ -1112,8 +1112,9 @@ pub(crate) fn line(frames: f64) {
     if presents == 0 {
         return;
     }
+    let [bad_size, bad_motion, bad_camera] = crate::dlssfg::take_streamline_rejections();
     tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, rejected (size {bad_size}, motion {bad_motion}, camera {bad_camera}), status {:#x}",
         presents as f64 / frames.max(1.0),
         TAGGED.swap(0, Relaxed),
         UNTAGGED.swap(0, Relaxed),

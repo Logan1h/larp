@@ -809,6 +809,8 @@ static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
+static SL_REJECTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SL_WARNED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
@@ -2529,6 +2531,7 @@ pub(crate) struct ForStreamline {
     pub keep: Box<dyn std::any::Any + Send>,
 }
 
+#[derive(Debug)]
 struct StreamlineProjection {
     to_clip: [[f32; 4]; 4],
     from_clip: [[f32; 4]; 4],
@@ -2609,6 +2612,145 @@ fn streamline_projection_rejects_invalid_inputs() {
     assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn streamline_rejections_count_each_reason_and_warn_once_per_reason() {
+    let made_for = [(1280u64, 720u32, 0i32), (1280, 720, 0)];
+    let counters: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let warned: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+
+    // Zero / oversized dimensions -> BadSize, warns once, counts every time.
+    for (render, vectors) in [([0, 720], [1280, 720]), ([1281, 720], [1280, 720]), ([1280, 720], [1280, 721])] {
+        let err = validate_streamline_inputs(
+            render,
+            vectors,
+            made_for,
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [0.1, 1000.0],
+            1.0,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err, StreamlineReject::BadSize);
+        let first = record_streamline_rejection(err, &counters, &warned);
+        assert_eq!(first, counters[0].load(Relaxed) == 1);
+    }
+
+    // Non-finite jitter / vector scale -> BadMotion, warns once.
+    for (jitter, scale) in [([f32::NAN, 0.0], [1.0, 1.0]), ([0.0, 0.0], [1.0, f32::INFINITY])] {
+        let err = validate_streamline_inputs(
+            [1280, 720],
+            [1280, 720],
+            made_for,
+            jitter,
+            scale,
+            [0.1, 1000.0],
+            1.0,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err, StreamlineReject::BadMotion);
+        let first = record_streamline_rejection(err, &counters, &warned);
+        assert_eq!(first, counters[1].load(Relaxed) == 1);
+    }
+
+    // Invalid camera planes / fov -> BadCamera, warns once.
+    let err = validate_streamline_inputs(
+        [1280, 720],
+        [1280, 720],
+        made_for,
+        [0.0, 0.0],
+        [1.0, 1.0],
+        [1.0, 1.0],
+        1.0,
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err, StreamlineReject::BadCamera);
+    assert!(record_streamline_rejection(err, &counters, &warned));
+
+    assert_eq!(counters.iter().map(|c| c.load(Relaxed)).collect::<Vec<_>>(), vec![3, 2, 1]);
+
+    // Valid inputs pass without incrementing any counter.
+    assert!(
+        validate_streamline_inputs(
+            [1280, 720],
+            [1280, 720],
+            made_for,
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [0.1, 1000.0],
+            1.0,
+            true,
+        )
+        .is_ok()
+    );
+
+    // Process-wide take_streamline_rejections() drains and resets counters.
+    let _ = take_streamline_rejections();
+    assert_eq!(take_streamline_rejections(), [0, 0, 0]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamlineReject {
+    BadSize = 0,
+    BadMotion = 1,
+    BadCamera = 2,
+}
+
+impl StreamlineReject {
+    fn label(self) -> &'static str {
+        match self {
+            Self::BadSize => "render/motion-vector dimensions out of bounds",
+            Self::BadMotion => "non-finite jitter or motion-vector scale",
+            Self::BadCamera => "invalid camera planes or fov",
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_streamline_inputs(
+    render: [u32; 2],
+    vectors_size: [u32; 2],
+    made_for: [(u64, u32, i32); 2],
+    jitter: [f32; 2],
+    vectors_scale: [f32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Result<StreamlineProjection, StreamlineReject> {
+    for (size, (width, height, _)) in [render, vectors_size].into_iter().zip(made_for) {
+        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
+            return Err(StreamlineReject::BadSize);
+        }
+    }
+    if !jitter.iter().chain(&vectors_scale).all(|v| v.is_finite()) {
+        return Err(StreamlineReject::BadMotion);
+    }
+    StreamlineProjection::new(planes, fov, render, depth_inverted).ok_or(StreamlineReject::BadCamera)
+}
+
+fn record_streamline_rejection(
+    reason: StreamlineReject,
+    counters: &[AtomicU64; 3],
+    warned: &[AtomicBool; 3],
+) -> bool {
+    let idx = reason as usize;
+    counters[idx].fetch_add(1, Relaxed);
+    !warned[idx].swap(true, Relaxed)
+}
+
+/// Returns and resets `[bad_size, bad_motion, bad_camera]` rejection counts
+/// observed in [`for_streamline`] since the last report (#3280).
+pub(crate) fn take_streamline_rejections() -> [u64; 3] {
+    [
+        SL_REJECTED[StreamlineReject::BadSize as usize].swap(0, Relaxed),
+        SL_REJECTED[StreamlineReject::BadMotion as usize].swap(0, Relaxed),
+        SL_REJECTED[StreamlineReject::BadCamera as usize].swap(0, Relaxed),
+    ]
+}
+
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
@@ -2616,17 +2758,37 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     if !enabled {
         return None;
     }
-    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
-        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
+    let projection = match validate_streamline_inputs(
+        inputs.render,
+        inputs.vectors_size,
+        inputs.copies.made_for,
+        inputs.jitter,
+        inputs.vectors_scale,
+        inputs.planes,
+        inputs.fov,
+        inputs.depth_inverted,
+    ) {
+        Ok(projection) => projection,
+        Err(reason) => {
+            if reason == StreamlineReject::BadCamera {
+                NO_CAMERA.fetch_add(1, Relaxed);
+            }
+            if record_streamline_rejection(reason, &SL_REJECTED, &SL_WARNED) {
+                tracing::warn!(
+                    reason = reason.label(),
+                    render = ?inputs.render,
+                    vectors_size = ?inputs.vectors_size,
+                    copied_depth = ?inputs.copies.made_for[0],
+                    copied_vectors = ?inputs.copies.made_for[1],
+                    jitter = ?inputs.jitter,
+                    vectors_scale = ?inputs.vectors_scale,
+                    planes = ?inputs.planes,
+                    fov = inputs.fov,
+                    "Streamline: frame inputs rejected; frame generation skipped for this reason"
+                );
+            }
             return None;
         }
-    }
-    if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
-        return None;
-    }
-    let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
-        NO_CAMERA.fetch_add(1, Relaxed);
-        return None;
     };
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
