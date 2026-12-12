@@ -95,7 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1041,7 +1041,7 @@ where
     let mut table = Vec::with_capacity(count * 2);
     let mut offsets = Vec::with_capacity(count);
     let mut buffers = Vec::new();
-    let mut held_buffers = HashSet::new();
+    let mut held_buffers = crate::host::FastSet::with_capacity_and_hasher(count, Default::default());
     let mut leases = Vec::with_capacity(count);
     let mut spans = Vec::with_capacity(count);
     let mut ranges = Vec::with_capacity(count);
@@ -1051,7 +1051,8 @@ where
         }
         table.extend_from_slice(&[address, gpu]);
         offsets.push(offset);
-        // Hold a shared slab once, without AddRef/Release for each BLAS in it.
+        // Hold a buffer shared by several BLASes (a slab, or the arena's block) once,
+        // without AddRef/Release for each BLAS in it.
         if held_buffers.insert(buffer_key(buffer)) {
             buffers.push(buffer.clone());
         }
